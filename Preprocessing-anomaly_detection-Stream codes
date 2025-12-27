@@ -1,0 +1,301 @@
+#Preprocessing File Code
+
+import pandas as pd
+import pyarrow as pa
+import pyarrow.parquet as pq
+from pathlib import Path
+import os
+
+excel_folder = r"D:\Project"
+parquet_folder = r"D:\Data Science\Advanced Big Data Analytics\Final Project\Dataset"
+
+os.makedirs(parquet_folder, exist_ok=True)
+print("Starting conversion - ALL UNICODE REMOVED\n")
+
+for file in Path(excel_folder).glob("*.xlsx"):
+    print(f"Processing file: {file.name}")
+    
+    df = pd.read_excel(file)
+    
+    # Create correct timestamp (microseconds = Spark compatible)
+    df['Timestamp'] = pd.to_datetime(
+        df['Date'].astype(str) + ' ' + df['Time'].astype(str),
+        dayfirst=True,
+        errors='coerce'
+    )
+    
+    # THIS LINE IS THE FIX - forces Spark-compatible timestamp
+    df['Timestamp'] = df['Timestamp'].astype('datetime64[us]')
+    
+    df = df.drop(['Date', 'Time'], axis=1)
+    
+    parquet_file = Path(parquet_folder) / (file.stem + ".parquet")
+    table = pa.Table.from_pandas(df)
+    pq.write_table(table, parquet_file, compression="snappy")
+    
+    print(f"SUCCESS: {parquet_file.name}\n")
+
+print("ALL FILES CONVERTED SUCCESSFULLY WITH CORRECT TIMESTAMP FORMAT!")
+print("Now run these commands:")
+print("hdfs dfs -rm -r /stream-input")
+print("hdfs dfs -mkdir /stream-input")
+print("hdfs dfs -put \"" + parquet_folder + "\\*.parquet\" /stream-input/")
+
+
+
+
+
+
+#anomaly_detection.py Code:
+
+
+
+import sys
+from pyspark.sql import SparkSession
+from pyspark.sql.functions import *
+from pyspark.sql.types import *
+
+# ==============================================================================
+# 1. INITIALIZATION & CONFIGURATION
+# ==============================================================================
+spark = SparkSession.builder \
+    .appName("SmartMeter_Anomaly_Demo") \
+    .config("spark.sql.shuffle.partitions", "5") \
+    .getOrCreate()
+
+# Reduce log noise to keep the demo clean
+spark.sparkContext.setLogLevel("ERROR")
+
+# --- PATHS ---
+# TRAIN_DIR: Where the system learns "Normal" (Must contain ALL historical data)
+TRAIN_DIR = "hdfs://localhost:9000/full-data/"
+
+# STREAM_DIR: Where the feeder script drops new files (Must be EMPTY at start)
+STREAM_DIR = "hdfs://localhost:9000/stream-input/"
+
+# CHECKPOINT_DIR: Spark's memory (Must be deleted before restarting)
+CHECKPOINT_DIR = "hdfs://localhost:9000/checkpoints/meter-anomalies/"
+
+# SCHEMA DEFINITION
+schema = StructType([
+    StructField("Current_L1", DoubleType(), True),
+    StructField("Current_L2", DoubleType(), True),
+    StructField("Current_L3", DoubleType(), True),
+    StructField("PF_L1", DoubleType(), True),
+    StructField("PF_L2", DoubleType(), True),
+    StructField("PF_L3", DoubleType(), True),
+    StructField("Voltage_L1", DoubleType(), True),
+    StructField("Voltage_L2", DoubleType(), True),
+    StructField("Voltage_L3", DoubleType(), True),
+    StructField("Meter_No", StringType(), True),
+    StructField("Timestamp", TimestampType(), True)
+])
+
+print("\n" + "="*60)
+print("   SMART METER ANOMALY DETECTION SYSTEM - DEMO MODE")
+print("="*60 + "\n")
+
+# ==============================================================================
+# 2. TRAINING PHASE (The "Brain")
+# ==============================================================================
+print(">>> [PHASE 1] Training: Learning behavior patterns from history...")
+
+try:
+    # Load historical data
+    history_df = spark.read.schema(schema).parquet(TRAIN_DIR).na.fill(0)
+
+    # Calculate the Average Current for every record
+    history_prep = history_df.withColumn("h_avg_current", 
+        (col("Current_L1") + col("Current_L2") + col("Current_L3")) / 3
+    )
+
+    # Statistical Profiling: Calculate Mean & Standard Deviation per Meter
+    meter_stats = history_prep.groupBy("Meter_No").agg(
+        mean("h_avg_current").alias("mu_curr"),
+        stddev("h_avg_current").alias("sigma_curr")
+    ).na.fill(0)
+
+    # DYNAMIC THRESHOLD CALCULATION
+    # Limit = Mean + (3 * Standard_Deviation) + Buffer
+    meter_limits = meter_stats.withColumn("Limit_Current", 
+        col("mu_curr") + (lit(3) * col("sigma_curr")) + lit(1.0)
+    ).select("Meter_No", "Limit_Current")
+
+    # Cache this lookup table for speed
+    meter_limits.cache()
+
+    count = meter_limits.count()
+    print(f">>> [COMPLETE] Learned unique thresholds for {count} meters.")
+    
+    if count == 0:
+        print("!!! ERROR: No training data found. Did you fill /training-data/ ?")
+        sys.exit(1)
+        
+    print(">>> Example Learned Limits:")
+    meter_limits.show(3)
+
+except Exception as e:
+    print(f"!!! CRITICAL ERROR IN TRAINING: {e}")
+    sys.exit(1)
+
+# ==============================================================================
+# 3. STREAMING PHASE (The "Eye")
+# ==============================================================================
+print("\n>>> [PHASE 2] Real-Time Monitoring Started...")
+
+# Read Stream
+stream_df = spark.readStream \
+    .schema(schema) \
+    .option("maxFilesPerTrigger", 1) \
+    .parquet(STREAM_DIR)
+
+# Watermark set to 2 hours to handle late arriving data
+stream_clean = stream_df.na.fill(0).withWatermark("Timestamp", "2 hours")
+
+# Calculate metrics for the incoming stream
+stream_features = stream_clean \
+    .withColumn("row_avg_current", (col("Current_L1") + col("Current_L2") + col("Current_L3")) / 3) \
+    .withColumn("row_avg_voltage", (col("Voltage_L1") + col("Voltage_L2") + col("Voltage_L3")) / 3)
+
+# Aggregate into 1-hour windows (Handles 15-30min intervals correctly)
+stream_agg = stream_features.groupBy(window("Timestamp", "1 hour"), "Meter_No").agg(
+    avg("row_avg_current").alias("avg_current"),
+    avg("row_avg_voltage").alias("avg_voltage")
+)
+
+# Join Stream with Learned Limits
+joined_stream = stream_agg.join(meter_limits, "Meter_No", "left")
+
+# APPLY DETECTION LOGIC
+processed = joined_stream.withColumn("Anomaly_Type", 
+    # RULE 1: THEFT / VOLTAGE BYPASS
+    # Logic: Voltage is Dead (<10V) BUT Load is Active (>5A).
+    when((col("avg_voltage") < 10.0) & (col("avg_current") > 5.0), "CRITICAL: Voltage Bypass")
+    
+    # RULE 2: DYNAMIC OVERLOAD
+    # Logic: Current exceeds this specific meter's historical Mean+3SD limit.
+    .when(col("avg_current") > col("Limit_Current"), "WARNING: Overload")
+    
+    .otherwise("Normal")
+)
+
+# ==============================================================================
+# 4. DASHBOARD OUTPUT (The "Display")
+# ==============================================================================
+def dashboard_display(df, batch_id):
+    df.persist()
+    
+    # Metrics
+    total_scanned = df.count()
+    anomalies = df.filter(col("Anomaly_Type") != "Normal")
+    anomaly_count = anomalies.count()
+    
+    # Dashboard Header
+    print(f"\n--- [BATCH {batch_id}] STREAM STATUS ---")
+    print(f"Meters Scanned : {total_scanned}")
+    print(f"Anomalies Found: {anomaly_count}")
+    
+    if anomaly_count > 0:
+        print("\n!!! ALERTS DETECTED !!!")
+        
+        # Select clean columns for display
+        display_table = anomalies.select(
+            col("window.start").alias("Timestamp"),
+            col("Meter_No"),
+            col("Anomaly_Type").alias("Issue"),
+            format_number("avg_current", 2).alias("Current(A)"),
+            format_number("Limit_Current", 2).alias("Limit(A)"),
+            format_number("avg_voltage", 2).alias("Voltage(V)")
+        )
+        display_table.show(truncate=False)
+    else:
+        print(">>> STATUS: System Healthy. Grid operating within normal parameters.")
+        
+    print("-" * 40)
+    df.unpersist()
+
+# Start the Stream in UPDATE mode (Instant results)
+query = processed.writeStream \
+    .outputMode("update") \
+    .foreachBatch(dashboard_display) \
+    .option("checkpointLocation", CHECKPOINT_DIR) \
+    .start()
+
+query.awaitTermination()
+
+
+
+
+
+#Stream.py Code:
+
+
+
+
+
+
+import time
+import subprocess
+import sys
+import datetime
+
+# ==========================================
+# CONFIGURATION
+# ==========================================
+SOURCE_DIR = "/full-data"       # Where files are waiting
+DEST_DIR   = "/stream-input"          # Where Spark is watching
+CHECKPOINT = "/checkpoints/meter-anomalies/" # We will warn you to clear this
+DELAY_SEC  = 10                    # Seconds between batches
+
+def run_cmd(cmd):
+    """Runs a shell command."""
+    subprocess.call(cmd, shell=True)
+
+def get_files():
+    """Lists parquet files in staging."""
+    process = subprocess.Popen(f"hdfs dfs -ls {SOURCE_DIR}", shell=True, stdout=subprocess.PIPE)
+    out, _ = process.communicate()
+    files = []
+    for line in out.decode().split('\n'):
+        if ".parquet" in line:
+            files.append(line.split()[-1])
+    return sorted(files)
+
+def main():
+    print("="*60)
+    print("      SMART METER STREAM SIMULATOR (V2)")
+    print("="*60)
+    print("!!! REMINDER: Did you delete the Spark checkpoint directory?")
+    print(f"!!! Run: hdfs dfs -rm -r {CHECKPOINT}")
+    print("="*60)
+    time.sleep(3) # Give user time to read
+
+    files = get_files()
+    if not files:
+        print(f"ERROR: No files found in {SOURCE_DIR}")
+        sys.exit(1)
+
+    print(f">>> Found {len(files)} files. Starting injection...")
+
+    for i, source_path in enumerate(files):
+        # Generate a unique name so Spark 100% sees it as new data
+        timestamp = int(time.time())
+        original_name = source_path.split('/')[-1]
+        new_name = f"data_{timestamp}_{i}.parquet"
+        dest_path = f"{DEST_DIR}/{new_name}"
+
+        print(f"[{i+1}/{len(files)}] Injecting: {new_name} ... ", end="")
+        
+        # COPY (not move) so you can re-run the demo easily later
+        # We rename it during the copy
+        run_cmd(f"hdfs dfs -cp {source_path} {dest_path}")
+        
+        print("SENT.")
+        
+        # Wait for Spark to digest this batch
+        time.sleep(DELAY_SEC)
+
+    print("\n>>> SIMULATION COMPLETE.")
+
+if __name__ == "__main__":
+    main()
